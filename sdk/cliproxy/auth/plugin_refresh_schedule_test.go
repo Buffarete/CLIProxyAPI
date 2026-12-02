@@ -16,6 +16,11 @@ import (
 //  3. The scheduler never wakes up for a plugin login, so shouldRefresh is never asked.
 //  4. Logins without a lead, NextRefreshAfter or expiry start to refresh (behaviour change).
 //  5. API key logins start to refresh.
+//  6. The real OpenCode Go plugin puts its access token in the api_key attribute,
+//     so the login looks like an API key. It must still refresh (fix #20 missed this).
+//  7. The host can drop NextRefreshAfter on reload. A plugin login that holds a
+//     refresh token must still refresh before its expiry.
+//  8. A plugin login with no refresh token (a real API key) must never refresh.
 
 func pluginLogin(expiry, nextRefresh time.Time) *Auth {
 	return &Auth{
@@ -80,5 +85,65 @@ func TestLoginWithoutLeadOrScheduleStaysUnrefreshed(t *testing.T) {
 	apiKey := &Auth{ID: "k", Provider: "opencode-go", Status: StatusActive, NextRefreshAfter: now.Add(-time.Minute), Attributes: map[string]string{"api_key": "k"}, Metadata: map[string]any{"expired": now.Add(-time.Hour).Format(time.RFC3339)}}
 	if mgr.shouldRefresh(apiKey, now) {
 		t.Fatal("shouldRefresh = true for an API key login, want false")
+	}
+}
+
+type fakePluginStorage struct{ refreshable bool }
+
+func (s *fakePluginStorage) SaveTokenToFile(string) error { return nil }
+func (s *fakePluginStorage) PluginRefreshable() bool      { return s.refreshable }
+
+// realPluginLogin matches what the OpenCode Go plugin hands the host: the token in
+// the api_key attribute, the expiry in metadata, and plugin-owned storage.
+func realPluginLogin(expiry time.Time, refreshable bool) *Auth {
+	return &Auth{
+		ID:         "opencode-go-real.json",
+		Provider:   "opencode-go",
+		Status:     StatusActive,
+		Storage:    &fakePluginStorage{refreshable: refreshable},
+		Attributes: map[string]string{"api_key": "access", "base_url": "https://example.invalid"},
+		Metadata: map[string]any{
+			"type":    "opencode-go",
+			"expired": expiry.UTC().Format(time.RFC3339),
+		},
+	}
+}
+
+func TestRealPluginLoginRefreshesBeforeExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	expiry := now.Add(30 * 24 * time.Hour)
+	mgr := NewManager(nil, nil, nil)
+	login := realPluginLogin(expiry, true)
+
+	if mgr.shouldRefresh(login, now) {
+		t.Fatal("shouldRefresh = true 30 days before expiry, want false")
+	}
+	at, ok := nextRefreshCheckAt(now, login, time.Minute)
+	if !ok {
+		t.Fatal("nextRefreshCheckAt did not schedule a refreshable plugin login")
+	}
+	if !at.Before(expiry) || at.Before(expiry.Add(-pluginRefreshLead)) {
+		t.Fatalf("nextRefreshCheckAt = %v, want within %v before expiry %v", at, pluginRefreshLead, expiry)
+	}
+	if !mgr.shouldRefresh(login, at) {
+		t.Fatalf("shouldRefresh = false at scheduled time %v, want true", at)
+	}
+	if !mgr.shouldRefresh(login, expiry.Add(time.Hour)) {
+		t.Fatal("shouldRefresh = false for an expired plugin login, want true")
+	}
+	if at, ok := nextRefreshCheckAt(expiry.Add(time.Hour), login, time.Minute); !ok || !at.Equal(expiry.Add(time.Hour)) {
+		t.Fatalf("nextRefreshCheckAt after expiry = %v, %v; want now, true", at, ok)
+	}
+}
+
+func TestPluginLoginWithoutRefreshTokenNeverRefreshes(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mgr := NewManager(nil, nil, nil)
+	login := realPluginLogin(now.Add(-time.Hour), false)
+	if mgr.shouldRefresh(login, now) {
+		t.Fatal("shouldRefresh = true for a plugin API key, want false")
+	}
+	if _, ok := nextRefreshCheckAt(now, login, time.Minute); ok {
+		t.Fatal("nextRefreshCheckAt scheduled a plugin API key")
 	}
 }

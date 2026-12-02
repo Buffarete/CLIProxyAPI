@@ -1161,6 +1161,22 @@ func (s *pluginTokenStorage) SetMetadata(meta map[string]any) {
 	s.meta = cloneAnyMap(meta)
 }
 
+var _ coreauth.PluginRefreshableStorage = (*pluginTokenStorage)(nil)
+
+// PluginRefreshable reports whether the stored login holds a refresh token, so
+// the host schedules a refresh before it expires.
+func (s *pluginTokenStorage) PluginRefreshable() bool {
+	if s == nil || len(s.rawJSON) == 0 {
+		return false
+	}
+	var raw map[string]any
+	if errUnmarshal := json.Unmarshal(s.rawJSON, &raw); errUnmarshal != nil {
+		return false
+	}
+	token, _ := raw["refresh_token"].(string)
+	return strings.TrimSpace(token) != ""
+}
+
 func (s *pluginTokenStorage) RawJSON() []byte {
 	if s == nil {
 		return nil
