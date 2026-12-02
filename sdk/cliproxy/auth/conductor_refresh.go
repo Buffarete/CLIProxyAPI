@@ -151,6 +151,9 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
 		return evaluator.ShouldRefresh(now, a)
 	}
+	if dueAt, ok := pluginRefreshDueAt(a); ok {
+		return !now.Before(dueAt)
+	}
 	if next, due := devinQuotaRevalidateAt(a, now); due {
 		return !next.After(now)
 	}
@@ -219,6 +222,34 @@ func pluginScheduledRefreshDue(a *Auth, now time.Time, hasExpiry bool) bool {
 		return false
 	}
 	return a.AuthKind() != AuthKindAPIKey
+}
+
+// pluginRefreshLead is how long before expiry the host refreshes a plugin login.
+const pluginRefreshLead = time.Hour
+
+// PluginRefreshableStorage is implemented by plugin-owned token storage. It
+// reports whether the stored login holds a refresh token. Plugin logins can look
+// like API keys (the OpenCode Go plugin puts its access token in the api_key
+// attribute), so the auth kind alone cannot tell the host to refresh them.
+type PluginRefreshableStorage interface {
+	PluginRefreshable() bool
+}
+
+// pluginRefreshDueAt returns when a refreshable plugin login is due for refresh:
+// pluginRefreshLead before its expiry. ok is false for other logins.
+func pluginRefreshDueAt(a *Auth) (time.Time, bool) {
+	if a == nil || a.Storage == nil {
+		return time.Time{}, false
+	}
+	storage, isPlugin := a.Storage.(PluginRefreshableStorage)
+	if !isPlugin || !storage.PluginRefreshable() {
+		return time.Time{}, false
+	}
+	expiry, hasExpiry := a.ExpirationTime()
+	if !hasExpiry || expiry.IsZero() {
+		return time.Time{}, false
+	}
+	return expiry.Add(-pluginRefreshLead), true
 }
 
 func authPreferredInterval(a *Auth) time.Duration {

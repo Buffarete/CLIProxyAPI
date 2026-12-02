@@ -454,6 +454,13 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time
 		return minDue, true
 	}
 
+	if dueAt, ok := pluginRefreshDueAt(auth); ok {
+		if !dueAt.After(now) {
+			return now, true
+		}
+		return dueAt, true
+	}
+
 	if auth.AuthKind() == AuthKindAPIKey {
 		return time.Time{}, false
 	}
