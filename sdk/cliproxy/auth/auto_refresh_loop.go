@@ -501,6 +501,11 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time
 	provider := strings.ToLower(auth.Provider)
 	lead := ProviderRefreshLead(provider, auth.Runtime)
 	if lead == nil {
+		// NextRefreshAfter has passed (the check above returns it while it is
+		// in the future), so a plugin-scheduled login is due now.
+		if pluginScheduledRefreshDue(auth, now, hasExpiry && !expiry.IsZero()) {
+			return now, true
+		}
 		return time.Time{}, false
 	}
 	if hasExpiry && !expiry.IsZero() {
