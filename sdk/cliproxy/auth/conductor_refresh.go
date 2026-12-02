@@ -192,7 +192,7 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	provider := strings.ToLower(a.Provider)
 	lead := ProviderRefreshLead(provider, a.Runtime)
 	if lead == nil {
-		return false
+		return pluginScheduledRefreshDue(a, now, hasExpiry && !expiry.IsZero())
 	}
 	if *lead <= 0 {
 		if hasExpiry && !expiry.IsZero() {
@@ -207,6 +207,18 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 		return now.Sub(lastRefresh) >= *lead
 	}
 	return true
+}
+
+// pluginScheduledRefreshDue reports whether a login whose provider has no
+// refresh lead (a plugin provider, such as OpenCode Go) is due for refresh. Such
+// providers set NextRefreshAfter themselves; once it has passed, the login is
+// due. Without this, plugin logins were never refreshed and failed with 401 when
+// their token expired.
+func pluginScheduledRefreshDue(a *Auth, now time.Time, hasExpiry bool) bool {
+	if a == nil || !hasExpiry || a.NextRefreshAfter.IsZero() || now.Before(a.NextRefreshAfter) {
+		return false
+	}
+	return a.AuthKind() != AuthKindAPIKey
 }
 
 func authPreferredInterval(a *Auth) time.Duration {
