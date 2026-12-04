@@ -45,7 +45,10 @@ func (h *Handler) PostBuffRecheck(c *gin.Context) {
 	for _, auth := range h.authManager.List() {
 		if auth != nil && isAuthFileListable(auth) {
 			known[auth.ID] = true
-			all = append(all, auth.ID)
+			// A disabled account has no plan to read; leave it out of a refresh-all.
+			if !auth.Disabled && auth.Status != coreauth.StatusDisabled {
+				all = append(all, auth.ID)
+			}
 		}
 	}
 	ids := all
