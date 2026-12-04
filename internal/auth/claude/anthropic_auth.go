@@ -29,7 +29,11 @@ const (
 	ProfileURL      = "https://api.anthropic.com/api/oauth/profile"
 	// RolesURL is the claude_cli role endpoint the native client queries right
 	// after a successful token exchange, alongside the profile lookup.
-	RolesURL         = "https://api.anthropic.com/api/oauth/claude_cli/roles"
+	RolesURL = "https://api.anthropic.com/api/oauth/claude_cli/roles"
+	// UsageURL is the plan-usage endpoint Claude Code's /usage reads. Its JSON
+	// holds the account's subscription windows, so a refresh can read limits
+	// without sending a model request.
+	UsageURL         = "https://api.anthropic.com/api/oauth/usage"
 	ClientID         = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 	RedirectURI      = "http://localhost:54545/callback"
 	ClaudeOAuthScope = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
@@ -229,6 +233,35 @@ func applyClaudeOAuthAxiosHeaders(req *http.Request) {
 	req.Close = true
 }
 
+// claudeOAuthHTTPError is a control-plane answer outside 2xx, with the status
+// and the first line of the body so a caller can tell a permanent block from a
+// temporary failure.
+type claudeOAuthHTTPError struct {
+	label  string
+	status int
+	body   string
+}
+
+func (e *claudeOAuthHTTPError) Error() string {
+	if e.body != "" {
+		return fmt.Sprintf("fetch Claude OAuth %s failed with status %d: %s", e.label, e.status, e.body)
+	}
+	return fmt.Sprintf("fetch Claude OAuth %s failed with status %d", e.label, e.status)
+}
+
+func oauthFirstLine(text string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	if len(line) > 200 {
+		line = line[:200]
+	}
+	return line
+}
+
+// ErrOAuthUsageNotAllowed reports Anthropic's block on plan OAuth for an
+// organization. The account has no plan usage to read, so a refresh leaves it
+// without a reading instead of reporting a failure.
+var ErrOAuthUsageNotAllowed = errors.New("Claude OAuth is not allowed for this organization")
+
 // fetchOAuthControlPlaneJSON issues an Axios-shaped OAuth control-plane GET and
 // returns the decoded response body. label names the endpoint in error text.
 func (o *ClaudeAuth) fetchOAuthControlPlaneJSON(ctx context.Context, endpoint, accessToken, label string) ([]byte, error) {
@@ -261,7 +294,7 @@ func (o *ClaudeAuth) fetchOAuthControlPlaneJSON(ctx context.Context, endpoint, a
 		return nil, fmt.Errorf("read Claude OAuth %s response: %w", label, errRead)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("fetch Claude OAuth %s failed with status %d", label, resp.StatusCode)
+		return nil, &claudeOAuthHTTPError{label: label, status: resp.StatusCode, body: oauthFirstLine(string(body))}
 	}
 	return body, nil
 }
@@ -295,6 +328,32 @@ func (o *ClaudeAuth) FetchOAuthRoles(ctx context.Context, accessToken string) (j
 		return nil, fmt.Errorf("parse Claude OAuth claude_cli roles response: body is not valid JSON")
 	}
 	return json.RawMessage(body), nil
+}
+
+// FetchOAuthUsage reads the account's subscription usage: the 5h and weekly
+// windows with their reset times, as Claude Code's /usage shows them. The read
+// costs no tokens and is the same endpoint the native client calls.
+func (o *ClaudeAuth) FetchOAuthUsage(ctx context.Context, accessToken string) ([]byte, error) {
+	body, errFetch := o.fetchOAuthControlPlaneJSON(ctx, UsageURL, accessToken, "usage")
+	if errFetch != nil {
+		var httpErr *claudeOAuthHTTPError
+		if errors.As(errFetch, &httpErr) && httpErr.status == http.StatusForbidden && strings.Contains(httpErr.body, "oauth_not_allowed_for_organization") {
+			return nil, ErrOAuthUsageNotAllowed
+		}
+		return nil, errFetch
+	}
+	if !json.Valid(body) {
+		return nil, fmt.Errorf("parse Claude OAuth usage response: body is not valid JSON")
+	}
+	return body, nil
+}
+
+// Client returns the HTTP client this auth uses for OAuth control-plane calls.
+func (o *ClaudeAuth) Client() *http.Client {
+	if o == nil {
+		return nil
+	}
+	return o.httpClient
 }
 
 // inspectOAuthAccount replays the login companion control-plane calls the native

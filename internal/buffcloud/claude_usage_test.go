@@ -70,6 +70,37 @@ func TestCodexUsageHeadersFromWham(t *testing.T) {
 	}
 }
 
+func TestClaudeUsageHeadersFromTheOAuthEndpoint(t *testing.T) {
+	// Recorded from /api/oauth/usage on 2026-12-04: the 5h window is running,
+	// the week is spent, and a per-model window has not started.
+	body := []byte(`{"five_hour":{"utilization":24.0,"resets_at":"2026-12-04T10:39:00.655110+00:00"},` +
+		`"seven_day":{"utilization":100.0,"resets_at":"2026-12-08T10:59:59.655110+00:00"},` +
+		`"seven_day_opus":null,"seven_day_sonnet":{"utilization":0,"resets_at":null}}`)
+	h, err := ClaudeUsageHeaders(body, usageNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"Anthropic-Ratelimit-Unified-5h-Utilization":        "0.24",
+		"Anthropic-Ratelimit-Unified-5h-Status":             "allowed",
+		"Anthropic-Ratelimit-Unified-5h-Reset":              "1796380740",
+		"Anthropic-Ratelimit-Unified-7d-Utilization":        "1",
+		"Anthropic-Ratelimit-Unified-7d-Status":             "rejected",
+		"Anthropic-Ratelimit-Unified-7d_sonnet-Utilization": "0",
+	}
+	for k, v := range want {
+		if got := h.Get(k); got != v {
+			t.Errorf("%s = %q, want %q", k, got, v)
+		}
+	}
+	if h.Get("Anthropic-Ratelimit-Unified-7d_opus-Utilization") != "" {
+		t.Fatalf("a null window set a reading: %v", h)
+	}
+	if _, err := ClaudeUsageHeaders([]byte(`{}`), usageNow); err == nil {
+		t.Fatal("an answer with no windows did not fail")
+	}
+}
+
 func epochOf(t time.Time) string { return strconv.FormatInt(t.Unix(), 10) }
 
 func TestAStatusZeroRowKeepsTheNetworkError(t *testing.T) {

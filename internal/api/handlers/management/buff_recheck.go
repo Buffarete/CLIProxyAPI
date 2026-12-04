@@ -5,24 +5,27 @@ package management
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/linked"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buffcloud"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // PostBuffRecheck serves POST /v8/management/buff/recheck. The body names the
 // accounts, {"ids": ["linked-claude_7.json"]}; an empty list or body means every
-// account. All of them are read at once: a Claude account through Claude
-// Code's /usage (no request with its token from the proxy), a Codex account
-// through wham/usage. Each success replaces the account's reading and clears
-// its cooldown; a failure leaves the account as it was. An account read in the
-// last two minutes is not read again. The answer has one result per account
-// ({id, at, cached, error}) and GET /buff/accounts' list after the reads.
+// account. All of them are read at once: a Claude account through the OAuth
+// usage endpoint behind Claude Code's /usage (no model request, no tokens), a
+// Codex account through wham/usage. Each success replaces the account's reading
+// and clears its cooldown; a failure leaves the account as it was. An account
+// read in the last two minutes is not read again. The answer has one result per
+// account ({id, at, cached, error}) and GET /buff/accounts' list after the reads.
 func (h *Handler) PostBuffRecheck(c *gin.Context) {
 	if h.authManager == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
@@ -42,7 +45,10 @@ func (h *Handler) PostBuffRecheck(c *gin.Context) {
 	for _, auth := range h.authManager.List() {
 		if auth != nil && isAuthFileListable(auth) {
 			known[auth.ID] = true
-			all = append(all, auth.ID)
+			// A disabled account has no plan to read; leave it out of a refresh-all.
+			if !auth.Disabled && auth.Status != coreauth.StatusDisabled {
+				all = append(all, auth.ID)
+			}
 		}
 	}
 	ids := all
@@ -97,10 +103,67 @@ type buffRecheckResult struct {
 	Error  string `json:"error,omitempty"`
 }
 
-// recheckOne reads one account's usage now: a Claude account through Claude
-// Code's /usage in its linked dir, a Codex account through wham/usage. On
-// success its cooldown is cleared and the new reading replaces the old one; on
-// failure the account is left as it was and the error says why.
+// readClaudeUsage reads a Claude account's plan windows from the OAuth usage
+// endpoint, the source behind Claude Code's /usage. It costs no tokens and makes
+// no model request. A linked account's token is refreshed from its Claude Code
+// dir first; when that or the read fails, a linked account falls back to the
+// CLI's own /usage text.
+func (h *Handler) readClaudeUsage(ctx context.Context, id string, auth *coreauth.Auth, now time.Time) (http.Header, error) {
+	claudeAuth := claudeauth.NewClaudeAuthWithProxyURL(nil, h.authProxyURL(auth))
+	if exp, ok := auth.AccessTokenExpirationTime(); ok && time.Until(exp) < 2*time.Minute {
+		if fresh, err := h.authManager.ForceRefreshAuth(ctx, id); err == nil && fresh != nil {
+			auth = fresh
+		}
+	}
+	if dir := linked.Dir(auth.Metadata); dir != "" {
+		if err := linked.Prepare(ctx, claudeAuth.Client(), auth.Metadata, now); err != nil {
+			return buffClaudeUsage(ctx, dir, now)
+		}
+	}
+	token, _ := auth.Metadata["access_token"].(string)
+	if strings.TrimSpace(token) == "" {
+		if dir := linked.Dir(auth.Metadata); dir != "" {
+			return buffClaudeUsage(ctx, dir, now)
+		}
+		// Nothing to read: an account with no token still has its cooldown
+		// cleared below, as a press with no reading always did.
+		return nil, nil
+	}
+	body, err := claudeAuth.FetchOAuthUsage(ctx, token)
+	if errors.Is(err, claudeauth.ErrOAuthUsageNotAllowed) {
+		// The organization blocks plan OAuth, so there is no usage to read. The
+		// account keeps its cooldown cleared and reports no reading.
+		return nil, nil
+	}
+	if err != nil {
+		if dir := linked.Dir(auth.Metadata); dir != "" {
+			return buffClaudeUsage(ctx, dir, now)
+		}
+		return nil, err
+	}
+	return buffcloud.ClaudeUsageHeaders(body, now)
+}
+
+// authProxyURL is the proxy one account's OAuth read goes through: its own
+// override, else the proxy configured for the whole server.
+func (h *Handler) authProxyURL(auth *coreauth.Auth) string {
+	if auth != nil {
+		if proxyURL := strings.TrimSpace(auth.ProxyURL); proxyURL != "" {
+			return proxyURL
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(h.cfg.ProxyURL)
+}
+
+// recheckOne reads one account's usage now: a Claude account through the OAuth
+// usage endpoint behind Claude Code's /usage, a Codex account through
+// wham/usage. On success its cooldown is cleared and the new reading replaces
+// the old one; on failure the account is left as it was and the error says why.
 func (h *Handler) recheckOne(ctx context.Context, id string, now time.Time) buffRecheckResult {
 	result := buffRecheckResult{ID: id}
 	buffRecheckMu.Lock()
@@ -117,8 +180,8 @@ func (h *Handler) recheckOne(ctx context.Context, id string, now time.Time) buff
 	}
 	var headers http.Header
 	switch {
-	case strings.EqualFold(auth.Provider, "claude") && linked.Dir(auth.Metadata) != "":
-		read, err := buffClaudeUsage(ctx, linked.Dir(auth.Metadata), now)
+	case strings.EqualFold(auth.Provider, "claude"):
+		read, err := h.readClaudeUsage(ctx, id, auth, now)
 		if err != nil {
 			result.Error = err.Error()
 			return result

@@ -180,6 +180,59 @@ func firstLine(text string) string {
 	return line
 }
 
+// claudeUsageWindow is one window in the OAuth usage answer: utilization is a
+// percentage of the limit, resets_at an RFC 3339 time (null while the window
+// has not started).
+type claudeUsageWindow struct {
+	Utilization *float64 `json:"utilization"`
+	ResetsAt    string   `json:"resets_at"`
+}
+
+// ClaudeUsageHeaders turns the /api/oauth/usage answer into the unified
+// rate-limit headers a real response carries: five_hour is the 5h window,
+// seven_day the 7d one, and the seven_day_<scope> keys per-model windows.
+func ClaudeUsageHeaders(body []byte, now time.Time) (http.Header, error) {
+	var answer map[string]json.RawMessage
+	if err := json.Unmarshal(body, &answer); err != nil {
+		return nil, fmt.Errorf("claude usage: unreadable answer: %v", err)
+	}
+	windows := []struct{ key, window string }{
+		{"five_hour", "5h"},
+		{"seven_day", "7d"},
+		{"seven_day_opus", "7d_opus"},
+		{"seven_day_sonnet", "7d_sonnet"},
+		{"seven_day_oauth_apps", "7d_oauth_apps"},
+	}
+	headers := http.Header{}
+	for _, w := range windows {
+		raw, ok := answer[w.key]
+		if !ok || len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		var win claudeUsageWindow
+		if err := json.Unmarshal(raw, &win); err != nil || win.Utilization == nil {
+			continue
+		}
+		prefix := "Anthropic-Ratelimit-Unified-" + w.window
+		used := math.Min(math.Max(*win.Utilization/100, 0), 1)
+		headers.Set(prefix+"-Utilization", strconv.FormatFloat(used, 'f', -1, 64))
+		status := "allowed"
+		if used >= 1 {
+			status = "rejected"
+		}
+		headers.Set(prefix+"-Status", status)
+		if win.ResetsAt != "" {
+			if reset, err := time.Parse(time.RFC3339, win.ResetsAt); err == nil {
+				headers.Set(prefix+"-Reset", strconv.FormatInt(reset.Unix(), 10))
+			}
+		}
+	}
+	if len(headers) == 0 {
+		return nil, fmt.Errorf("claude usage: no limits in %q", firstLine(string(body)))
+	}
+	return headers, nil
+}
+
 // CodexUsageHeaders turns wham/usage's rate_limit windows into the x-codex-*
 // headers a Codex response carries; nil when the answer has none.
 func CodexUsageHeaders(usage CodexUsage) http.Header {
