@@ -29,7 +29,11 @@ const (
 	ProfileURL      = "https://api.anthropic.com/api/oauth/profile"
 	// RolesURL is the claude_cli role endpoint the native client queries right
 	// after a successful token exchange, alongside the profile lookup.
-	RolesURL         = "https://api.anthropic.com/api/oauth/claude_cli/roles"
+	RolesURL = "https://api.anthropic.com/api/oauth/claude_cli/roles"
+	// UsageURL is the plan-usage endpoint Claude Code's /usage reads. Its JSON
+	// holds the account's subscription windows, so a refresh can read limits
+	// without sending a model request.
+	UsageURL         = "https://api.anthropic.com/api/oauth/usage"
 	ClientID         = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 	RedirectURI      = "http://localhost:54545/callback"
 	ClaudeOAuthScope = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
@@ -295,6 +299,28 @@ func (o *ClaudeAuth) FetchOAuthRoles(ctx context.Context, accessToken string) (j
 		return nil, fmt.Errorf("parse Claude OAuth claude_cli roles response: body is not valid JSON")
 	}
 	return json.RawMessage(body), nil
+}
+
+// FetchOAuthUsage reads the account's subscription usage: the 5h and weekly
+// windows with their reset times, as Claude Code's /usage shows them. The read
+// costs no tokens and is the same endpoint the native client calls.
+func (o *ClaudeAuth) FetchOAuthUsage(ctx context.Context, accessToken string) ([]byte, error) {
+	body, errFetch := o.fetchOAuthControlPlaneJSON(ctx, UsageURL, accessToken, "usage")
+	if errFetch != nil {
+		return nil, errFetch
+	}
+	if !json.Valid(body) {
+		return nil, fmt.Errorf("parse Claude OAuth usage response: body is not valid JSON")
+	}
+	return body, nil
+}
+
+// Client returns the HTTP client this auth uses for OAuth control-plane calls.
+func (o *ClaudeAuth) Client() *http.Client {
+	if o == nil {
+		return nil
+	}
+	return o.httpClient
 }
 
 // inspectOAuthAccount replays the login companion control-plane calls the native
