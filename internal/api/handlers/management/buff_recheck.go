@@ -5,6 +5,7 @@ package management
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -126,6 +127,11 @@ func (h *Handler) readClaudeUsage(ctx context.Context, id string, auth *coreauth
 		return nil, nil
 	}
 	body, err := claudeAuth.FetchOAuthUsage(ctx, token)
+	if errors.Is(err, claudeauth.ErrOAuthUsageNotAllowed) {
+		// The organization blocks plan OAuth, so there is no usage to read. The
+		// account keeps its cooldown cleared and reports no reading.
+		return nil, nil
+	}
 	if err != nil {
 		if dir := linked.Dir(auth.Metadata); dir != "" {
 			return buffClaudeUsage(ctx, dir, now)

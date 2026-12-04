@@ -233,6 +233,35 @@ func applyClaudeOAuthAxiosHeaders(req *http.Request) {
 	req.Close = true
 }
 
+// claudeOAuthHTTPError is a control-plane answer outside 2xx, with the status
+// and the first line of the body so a caller can tell a permanent block from a
+// temporary failure.
+type claudeOAuthHTTPError struct {
+	label  string
+	status int
+	body   string
+}
+
+func (e *claudeOAuthHTTPError) Error() string {
+	if e.body != "" {
+		return fmt.Sprintf("fetch Claude OAuth %s failed with status %d: %s", e.label, e.status, e.body)
+	}
+	return fmt.Sprintf("fetch Claude OAuth %s failed with status %d", e.label, e.status)
+}
+
+func oauthFirstLine(text string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	if len(line) > 200 {
+		line = line[:200]
+	}
+	return line
+}
+
+// ErrOAuthUsageNotAllowed reports Anthropic's block on plan OAuth for an
+// organization. The account has no plan usage to read, so a refresh leaves it
+// without a reading instead of reporting a failure.
+var ErrOAuthUsageNotAllowed = errors.New("Claude OAuth is not allowed for this organization")
+
 // fetchOAuthControlPlaneJSON issues an Axios-shaped OAuth control-plane GET and
 // returns the decoded response body. label names the endpoint in error text.
 func (o *ClaudeAuth) fetchOAuthControlPlaneJSON(ctx context.Context, endpoint, accessToken, label string) ([]byte, error) {
@@ -265,7 +294,7 @@ func (o *ClaudeAuth) fetchOAuthControlPlaneJSON(ctx context.Context, endpoint, a
 		return nil, fmt.Errorf("read Claude OAuth %s response: %w", label, errRead)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("fetch Claude OAuth %s failed with status %d", label, resp.StatusCode)
+		return nil, &claudeOAuthHTTPError{label: label, status: resp.StatusCode, body: oauthFirstLine(string(body))}
 	}
 	return body, nil
 }
@@ -307,6 +336,10 @@ func (o *ClaudeAuth) FetchOAuthRoles(ctx context.Context, accessToken string) (j
 func (o *ClaudeAuth) FetchOAuthUsage(ctx context.Context, accessToken string) ([]byte, error) {
 	body, errFetch := o.fetchOAuthControlPlaneJSON(ctx, UsageURL, accessToken, "usage")
 	if errFetch != nil {
+		var httpErr *claudeOAuthHTTPError
+		if errors.As(errFetch, &httpErr) && httpErr.status == http.StatusForbidden && strings.Contains(httpErr.body, "oauth_not_allowed_for_organization") {
+			return nil, ErrOAuthUsageNotAllowed
+		}
 		return nil, errFetch
 	}
 	if !json.Valid(body) {
