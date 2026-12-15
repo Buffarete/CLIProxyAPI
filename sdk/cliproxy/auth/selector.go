@@ -1640,7 +1640,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		kept, dropped = dropNearLimit(auths, model, paced.now())
 	}
 	if len(dropped) > 0 {
-		selectorLogEntry(ctx).Debugf("room-routing: paced leaves out accounts near a limit | dropped=%s model=%s", strings.Join(dropped, ","), model)
+		selectorLogEntry(ctx).Debugf("room-routing: paced leaves out accounts near a limit, or spare | dropped=%s model=%s", strings.Join(dropped, ","), model)
 	}
 	auth, err := s.pickBound(ctx, provider, model, opts, kept)
 	if err == nil && auth != nil {

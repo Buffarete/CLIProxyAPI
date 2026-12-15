@@ -273,3 +273,85 @@ func TestPacedKeepsBoundAccountWhenRebindIsNever(t *testing.T) {
 		t.Fatalf("pick = %v, %v; want the bound account %s kept while it can still serve", got, err, a.ID)
 	}
 }
+
+// weeklyOnly builds a Claude account whose responses carry only a weekly
+// window, like a plan with no 5-hour limit.
+func (f *pacedFixture) weeklyOnly(id string, used7d, hours7d float64) *Auth {
+	headers := map[string]string{
+		"anthropic-ratelimit-unified-7d-utilization": fmt.Sprintf("%g", used7d),
+		"anthropic-ratelimit-unified-7d-reset":       epoch(f.now.Add(time.Duration(hours7d * float64(time.Hour)))),
+		"anthropic-ratelimit-unified-status":         "allowed",
+	}
+	return observedAuth(id, "claude", headers, f.now.Add(-time.Minute))
+}
+
+func TestPacedPutsFiveHourAccountsBeforeAWeeklyOnlyOne(t *testing.T) {
+	f := newPacedFixture(t)
+	// spare has the best weekly pace by far, but no 5-hour window: its room
+	// keeps, while a 5-hour window left unused is lost at its reset.
+	spare := f.weeklyOnly("spare", 0.0, 100)
+	a := f.account("a", 0.6, 2, 0.6, 150)
+	b := f.account("b", 0.7, 2, 0.6, 150)
+	counts := f.spread("five", 6, spare, a, b)
+	if counts["spare"] != 0 {
+		t.Fatalf("sessions = %v, want none on the weekly-only account while a and b have 5h room", counts)
+	}
+}
+
+func TestPacedSpillsToAWeeklyOnlyAccountWhenFiveHourRoomRunsLow(t *testing.T) {
+	f := newPacedFixture(t)
+	spare := f.weeklyOnly("spare", 0.5, 100)
+	a := f.account("a", 0.85, 2, 0.2, 150)
+	b := f.account("b", 0.9, 2, 0.2, 150)
+	counts := f.spread("spill", 4, spare, a, b)
+	if counts["spare"] != 4 {
+		t.Fatalf("sessions = %v, want all on the weekly-only account (a and b under 20%% of 5h)", counts)
+	}
+}
+
+func TestPacedMovesABoundSessionOffAWeeklyOnlyAccountWhenFiveHourRoomReturns(t *testing.T) {
+	f := newPacedFixture(t)
+	spare := f.weeklyOnly("spare", 0.3, 100)
+	a := f.account("a", 0.92, 2, 0.4, 150)
+	if got := f.session("back", "claude-opus-5-5", spare, a); got != "spare" {
+		t.Fatalf("with a at 8%% of 5h the session went to %s, want spare", got)
+	}
+	setUsed5h(a, 0.0, f.now)
+	if got := f.session("back", "claude-opus-5-5", spare, a); got != "a" {
+		t.Fatalf("after a's 5h reset the session stayed on %s, want a move to a", got)
+	}
+}
+
+func TestPacedSpendsAWeeklyOnlyAccountInItsLastDay(t *testing.T) {
+	f := newPacedFixture(t)
+	// 20 h to its reset with 60% left: from here it is paced like the others,
+	// so its week is spent, not lost.
+	ending := f.weeklyOnly("ending", 0.4, 20)
+	a := f.account("a", 0.3, 2, 0.5, 150)
+	if got := f.session("due", "claude-opus-5-5", ending, a); got != "ending" {
+		t.Fatalf("new session went to %s, want ending (60%% of its week left, 20 h to go)", got)
+	}
+}
+
+func TestPaceOfMarksOnlyAHeardWeeklyOnlyAccountAsSpare(t *testing.T) {
+	now := time.Now()
+	f := &pacedFixture{t: t, now: now}
+	if !PaceOf(f.weeklyOnly("w", 0.2, 100), "claude-opus-5-5", now).Spare {
+		t.Fatal("weekly-only account with 100 h to its reset is not spare")
+	}
+	if PaceOf(f.weeklyOnly("w", 0.2, 30), "claude-opus-5-5", now).Spare {
+		t.Fatal("weekly-only account 30 h before its reset is still spare")
+	}
+	if PaceOf(&Auth{ID: "new", Provider: "claude"}, "claude-opus-5-5", now).Spare {
+		t.Fatal("an account never heard from counts as spare")
+	}
+	// A 5-hour window whose reset has passed still marks a 5-hour account.
+	lapsed := claudeAuth("lapsed", 0.5, now.Add(-time.Minute), 0.2, now.Add(100*time.Hour), now.Add(-6*time.Hour))
+	if PaceOf(lapsed, "claude-opus-5-5", now).Spare {
+		t.Fatal("an account with a lapsed 5h window counts as spare")
+	}
+	codex := codexAuth("codex", 10, now.Add(time.Hour), 20, now.Add(100*time.Hour), now)
+	if PaceOf(codex, "", now).Spare {
+		t.Fatal("a Codex account with a primary window counts as spare")
+	}
+}
