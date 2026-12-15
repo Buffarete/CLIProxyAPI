@@ -80,7 +80,7 @@ type Pace struct {
 	// exactly by WeekResetsAt.
 	TargetRate float64
 	// Spare is set for an account heard from with no 5-hour window for this
-	// model, more than pacedSpareUntil before its weekly reset.
+	// model, more than pacedSpareUntil before a known weekly reset.
 	Spare bool
 }
 
@@ -118,7 +118,9 @@ func PaceOf(auth *Auth, model string, now time.Time) Pace {
 		}
 		left := math.Max(1-room.Used-reserve.For(room.Window), 0)
 		if pacedWeeklyWindow(room.Window) {
-			if left < pace.Week {
+			// A week still unused (left 1) keeps its reset too, so a spare
+			// account at 0% still leaves spare in its last pacedSpareUntil.
+			if left < pace.Week || (left == pace.Week && pace.WeekResetsAt.IsZero()) {
 				pace.Week, pace.WeekResetsAt = left, room.ResetsAt
 			}
 			continue
@@ -130,7 +132,10 @@ func PaceOf(auth *Auth, model string, now time.Time) Pace {
 		until = pace.WeekResetsAt.Sub(now)
 	}
 	pace.TargetRate = pace.Week / math.Max(until.Hours(), 1)
-	pace.Spare = heard && !fiveHour && until > pacedSpareUntil
+	// Spare needs a live weekly reading: once its reset has passed, a reading
+	// with no 5-hour window (such as a 7d-rejected reply, which leaves the 5h
+	// headers out on a 5-hour account) says nothing about the new week.
+	pace.Spare = heard && !fiveHour && !pace.WeekResetsAt.IsZero() && until > pacedSpareUntil
 	return pace
 }
 
