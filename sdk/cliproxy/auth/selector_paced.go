@@ -11,6 +11,12 @@ package auth
 // little 5-hour room gets no new session while another has more, and a bound
 // session leaves an account near its 5-hour limit, or with its week spent,
 // before it gets a 429.
+//
+// An account with no 5-hour window (a weekly-only plan) is spare: 5-hour
+// windows are lost at each reset, while its weekly room keeps. It gets a new
+// session only when no account with a 5-hour window has room, and its bound
+// sessions move back once one has. In the last pacedSpareUntil before its
+// weekly reset it is paced like the others, so its week is spent, not lost.
 
 import (
 	"context"
@@ -47,6 +53,9 @@ const (
 	// pacedUnknownWeek is the time to reset assumed for a weekly window with no
 	// known reset (an account never heard from).
 	pacedUnknownWeek = 7 * 24 * time.Hour
+	// pacedSpareUntil is how long before its weekly reset a weekly-only account
+	// stops being spare.
+	pacedSpareUntil = 36 * time.Hour
 )
 
 // IsRoomStrategy reports whether strategy is one of the room selector's.
@@ -70,6 +79,9 @@ type Pace struct {
 	// TargetRate is the share of the weekly limit per hour that spends Week
 	// exactly by WeekResetsAt.
 	TargetRate float64
+	// Spare is set for an account heard from with no 5-hour window for this
+	// model, more than pacedSpareUntil before a known weekly reset.
+	Spare bool
 }
 
 // Gate is the room the floor and the move rules test: the 5-hour room, or 0
@@ -92,16 +104,23 @@ func PaceOf(auth *Auth, model string, now time.Time) Pace {
 	}
 	reserve := ReserveOf(auth)
 	model = strings.ToLower(model)
+	heard, fiveHour := false, false
 	for _, room := range reserveRooms(auth.Provider, auth.Quota) {
 		if family := reserveWindowModel(room.Window); family != "" && (model == "" || !strings.Contains(model, family)) {
 			continue
+		}
+		heard = true
+		if !pacedWeeklyWindow(room.Window) {
+			fiveHour = true
 		}
 		if !room.ResetsAt.IsZero() && !room.ResetsAt.After(now) {
 			continue
 		}
 		left := math.Max(1-room.Used-reserve.For(room.Window), 0)
 		if pacedWeeklyWindow(room.Window) {
-			if left < pace.Week {
+			// A week still unused (left 1) keeps its reset too, so a spare
+			// account at 0% still leaves spare in its last pacedSpareUntil.
+			if left < pace.Week || (left == pace.Week && pace.WeekResetsAt.IsZero()) {
 				pace.Week, pace.WeekResetsAt = left, room.ResetsAt
 			}
 			continue
@@ -113,6 +132,10 @@ func PaceOf(auth *Auth, model string, now time.Time) Pace {
 		until = pace.WeekResetsAt.Sub(now)
 	}
 	pace.TargetRate = pace.Week / math.Max(until.Hours(), 1)
+	// Spare needs a live weekly reading: once its reset has passed, a reading
+	// with no 5-hour window (such as a 7d-rejected reply, which leaves the 5h
+	// headers out on a 5-hour account) says nothing about the new week.
+	pace.Spare = heard && !fiveHour && !pace.WeekResetsAt.IsZero() && until > pacedSpareUntil
 	return pace
 }
 
@@ -230,12 +253,24 @@ func (s *RoomSelector) pickPacedLocked(ctx context.Context, model string, opts c
 	return chosen.auth
 }
 
-func (s *RoomSelector) pacedBetter(a, b pacedCandidate) bool {
-	aOpen, bOpen := a.pace.Gate() >= pacedNewSessionFloor, b.pace.Gate() >= pacedNewSessionFloor
-	if aOpen != bOpen {
-		return aOpen
+// pacedTier orders accounts for a new session: open accounts with a 5-hour
+// window, then open spare ones, then the rest.
+func pacedTier(p Pace) int {
+	switch {
+	case p.Gate() < pacedNewSessionFloor:
+		return 2
+	case p.Spare:
+		return 1
 	}
-	if aOpen {
+	return 0
+}
+
+func (s *RoomSelector) pacedBetter(a, b pacedCandidate) bool {
+	aTier, bTier := pacedTier(a.pace), pacedTier(b.pace)
+	if aTier != bTier {
+		return aTier < bTier
+	}
+	if aTier < 2 {
 		if a.score != b.score {
 			return a.score > b.score
 		}
@@ -267,8 +302,12 @@ func describePacedCandidates(candidates []pacedCandidate, now time.Time) string 
 		if !c.pace.WeekResetsAt.IsZero() {
 			reset = fmt.Sprintf("%.0fh", c.pace.WeekResetsAt.Sub(now).Hours())
 		}
-		parts = append(parts, fmt.Sprintf("%s 5h=%.2f week=%.2f reset=%s rate=%.4f/h active=%d score=%.5f",
-			c.auth.ID, c.pace.FiveHour, c.pace.Week, reset, c.pace.TargetRate, c.active, c.score))
+		spare := ""
+		if c.pace.Spare {
+			spare = " spare"
+		}
+		parts = append(parts, fmt.Sprintf("%s 5h=%.2f week=%.2f reset=%s rate=%.4f/h active=%d score=%.5f%s",
+			c.auth.ID, c.pace.FiveHour, c.pace.Week, reset, c.pace.TargetRate, c.active, c.score, spare))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -287,15 +326,20 @@ func (s *SessionAffinitySelector) pacedSelector() *RoomSelector {
 // week spent, for model while another usable account has 5-hour room, so a session bound to one of them moves
 // now, before it gets a 429. Moving costs one prompt-cache rebuild; a 429
 // costs the session its turn. When no account has room, nothing is dropped.
+// Spare accounts are also left out while an account with a 5-hour window has
+// room, so sessions that spilled onto one move back.
 func dropNearLimit(auths []*Auth, model string, now time.Time) ([]*Auth, []string) {
-	roomy := false
+	roomy, roomyFiveHour := false, false
 	for _, auth := range auths {
 		if blocked, _, _ := isAuthBlockedForModel(auth, model, now); blocked {
 			continue
 		}
-		if PaceOf(auth, model, now).Gate() >= pacedNewSessionFloor {
+		if pace := PaceOf(auth, model, now); pace.Gate() >= pacedNewSessionFloor {
 			roomy = true
-			break
+			if !pace.Spare {
+				roomyFiveHour = true
+				break
+			}
 		}
 	}
 	if !roomy {
@@ -304,7 +348,11 @@ func dropNearLimit(auths []*Auth, model string, now time.Time) ([]*Auth, []strin
 	kept := make([]*Auth, 0, len(auths))
 	var dropped []string
 	for _, auth := range auths {
-		if auth != nil && PaceOf(auth, model, now).Gate() < pacedMoveAt {
+		if auth == nil {
+			kept = append(kept, auth)
+			continue
+		}
+		if pace := PaceOf(auth, model, now); pace.Gate() < pacedMoveAt || (roomyFiveHour && pace.Spare) {
 			dropped = append(dropped, auth.ID)
 			continue
 		}
