@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -311,29 +312,23 @@ func claudeCanonicalModel(model string) string {
 	return model
 }
 
-// claudeModelHasPerTurnEffort reports models whose 2.1.321 catalog capability
-// per_turn_effort puts per-turn-control-2026-07-01 on every first-party request.
+// The 5.5 checks cover 5.5 and every later version of the family, so a new
+// model (for example claude-opus-5-6) gets the newest request shape.
 func isClaudeOpus55Model(model string) bool {
-	model = claudeCanonicalModel(model)
-	return model == "claude-opus-5-5" || strings.HasPrefix(model, "claude-opus-5-5[")
+	return registry.ClaudeModelAtLeast(model, "opus", 5, 5)
 }
 
 func isClaudeSonnet55Model(model string) bool {
-	model = claudeCanonicalModel(model)
-	return model == "claude-sonnet-5-5" || strings.HasPrefix(model, "claude-sonnet-5-5-") || strings.HasPrefix(model, "claude-sonnet-5-5[")
+	return registry.ClaudeModelAtLeast(model, "sonnet", 5, 5)
 }
 
+// isClaudeSonnet5Model reports Sonnet 5.0 only.
 func isClaudeSonnet5Model(model string) bool {
-	model = claudeCanonicalModel(model)
-	if isClaudeSonnet55Model(model) {
-		return false
-	}
-	return model == "claude-sonnet-5" || strings.HasPrefix(model, "claude-sonnet-5-") || strings.HasPrefix(model, "claude-sonnet-5[")
+	return registry.ClaudeModelIs(model, "sonnet", 5, 0)
 }
 
 func isClaudeHaiku55Model(model string) bool {
-	model = claudeCanonicalModel(model)
-	return model == "claude-haiku-5-5" || strings.HasPrefix(model, "claude-haiku-5-5-") || strings.HasPrefix(model, "claude-haiku-5-5[") || model == "claude-haiku-5.5" || strings.HasPrefix(model, "claude-haiku-5.5-") || strings.HasPrefix(model, "claude-haiku-5.5[")
+	return registry.ClaudeModelAtLeast(model, "haiku", 5, 5)
 }
 
 // isClaudeFable51OnlyModel reports Fable 5.1 specifically, excluding Mythos
