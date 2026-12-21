@@ -30,6 +30,7 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 - `internal/runtime/executor/` — Per-provider runtime executors (incl. Codex WebSocket)
 - `internal/translator/` — Provider protocol translators (and shared `common`)
 - `internal/registry/` — Model registry + remote updater (`StartModelsUpdater`); `--local-model` disables remote updates
+- Claude models come from Anthropic's `/v1/models` read with a Claude login (`sdk/cliproxy/service_claude_models.go`, every 30 min, cached in `claude-models.json` next to the config); `models.json` is only the seed. Gate Claude request shapes by family and version (`registry.ClaudeModelAtLeast`), never by exact ID.
 - `internal/store/` — Storage implementations and secret resolution
 - `internal/managementasset/` — Config snapshots and management assets
 - `internal/cache/` — Request signature caching

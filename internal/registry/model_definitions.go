@@ -43,8 +43,12 @@ type staticModelsJSON struct {
 	Meta        []*ModelInfo `json:"meta"`
 }
 
-// GetClaudeModels returns the standard Claude model definitions.
+// GetClaudeModels returns the Claude models: the list fetched from Anthropic,
+// or the models.json seed until the first fetch.
 func GetClaudeModels() []*ModelInfo {
+	if fetched := fetchedClaudeModels(); len(fetched) > 0 {
+		return cloneModelInfos(fetched)
+	}
 	return cloneModelInfos(getModels().Claude)
 }
 
@@ -604,6 +608,9 @@ func LookupStaticModelInfoByChannel(modelID, channel string) *ModelInfo {
 		return nil
 	}
 	models := GetStaticModelDefinitionsByChannel(channel)
+	if strings.EqualFold(strings.TrimSpace(channel), "claude") {
+		models = claudeLookupModels()
+	}
 	for _, model := range models {
 		if model != nil && model.ID == modelID {
 			return cloneModelInfo(model)
@@ -634,8 +641,9 @@ func LookupStaticModelInfo(modelID string) *ModelInfo {
 	}
 
 	data := getModels()
+	claude := claudeLookupModels()
 	allModels := [][]*ModelInfo{
-		data.Claude,
+		claude,
 		data.Gemini,
 		data.Vertex,
 		data.AIStudio,
@@ -657,7 +665,7 @@ func LookupStaticModelInfo(modelID string) *ModelInfo {
 	// Dated and bracketed Claude variants (claude-sonnet-5-5-20261001,
 	// claude-opus-5-5[1m]) share the capabilities of their catalog entry.
 	for _, familyID := range claudeFamilyModelIDs(modelID) {
-		for _, m := range data.Claude {
+		for _, m := range claude {
 			if m != nil && m.ID == familyID {
 				return cloneModelInfo(m)
 			}
